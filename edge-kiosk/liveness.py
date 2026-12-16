@@ -214,14 +214,14 @@ class LivenessGate:
 
             if d_right > 0 and d_left > 0:
                 ratio = d_left / d_right
-                if ratio < 0.32 or ratio > 3.1:
+                if ratio < 0.45 or ratio > 2.2:
                     return False, "Turn slightly toward camera"
 
             d_top = float(np.hypot(nose[0] - forehead[0], nose[1] - forehead[1]))
             d_bottom = float(np.hypot(nose[0] - chin[0], nose[1] - chin[1]))
             if d_top > 0 and d_bottom > 0:
                 v_ratio = d_top / d_bottom
-                if v_ratio < 0.35 or v_ratio > 3.0:
+                if v_ratio < 0.40 or v_ratio > 2.5:
                     return False, "Turn slightly toward camera"
 
             return True, "Pose OK"

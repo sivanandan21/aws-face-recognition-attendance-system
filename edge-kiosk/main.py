@@ -87,7 +87,7 @@ class EdgeKioskApp:
         # 3. Process each detected face
         for face in faces:
             # Reject low-confidence or corrupt crops immediately
-            if face.confidence < 0.80:
+            if face.confidence < config.face_conf_threshold:
                 continue
             if (
                 face.crop is None

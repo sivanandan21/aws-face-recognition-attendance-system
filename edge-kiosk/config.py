@@ -43,7 +43,7 @@ class EdgeConfig:
     vexdet_wbf_iou_threshold: float = float(os.getenv("VEXDET_WBF_IOU_THRESHOLD", "0.55"))
     vexdet_device: str = os.getenv("VEXDET_DEVICE", "auto")
     face_padding_percent: float = float(os.getenv("FACE_PADDING_PERCENT", "0.30"))
-    face_conf_threshold: float = float(os.getenv("FACE_CONF_THRESHOLD", "0.80"))
+    face_conf_threshold: float = float(os.getenv("FACE_CONF_THRESHOLD", "0.85"))
     min_face_size: int = int(os.getenv("MIN_FACE_SIZE", "120"))
 
     # Quality & Liveness Gates
@@ -62,7 +62,7 @@ class EdgeConfig:
     max_disappeared_frames: int = int(os.getenv("MAX_DISAPPEARED_FRAMES", "20"))
     burst_frame_count: int = int(os.getenv("BURST_FRAME_COUNT", "4"))
     burst_window_seconds: float = float(os.getenv("BURST_WINDOW_SECONDS", "0.6"))
-    min_consecutive_valid_frames: int = int(os.getenv("MIN_CONSECUTIVE_VALID_FRAMES", "2"))
+    min_consecutive_valid_frames: int = int(os.getenv("MIN_CONSECUTIVE_VALID_FRAMES", "3"))
 
     # Backend API Settings
     api_base_url: str = os.getenv("API_BASE_URL", "https://api.example.com").rstrip("/")

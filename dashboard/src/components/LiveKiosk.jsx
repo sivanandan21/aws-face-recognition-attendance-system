@@ -1,6 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { checkInStudent, fetchUsers, fetchAttendance, removeAttendanceRecord } from '../services/api'
-import { buildFaceMatcher, detectAndMatchAllFaces, getModelStatus, loadModels, STRICT_DISTANCE_THRESHOLD } from '../services/faceMatcher'
+import {
+  buildFaceMatcher,
+  detectAndMatchAllFaces,
+  getConfiguredDistanceThreshold,
+  getModelStatus,
+  loadModels,
+} from '../services/faceMatcher'
 
 export default function LiveKiosk({ onScanSuccess }) {
   const [cameraActive, setCameraActive] = useState(false)
@@ -28,7 +34,7 @@ export default function LiveKiosk({ onScanSuccess }) {
   useEffect(() => {
     enrolledUsersRef.current = enrolledUsers
     if (enrolledUsers.length > 0 && modelsReady) {
-      buildFaceMatcher(enrolledUsers, STRICT_DISTANCE_THRESHOLD).catch(() => {})
+      buildFaceMatcher(enrolledUsers).catch(() => {})
     }
   }, [enrolledUsers, modelsReady])
 
@@ -56,7 +62,7 @@ export default function LiveKiosk({ onScanSuccess }) {
         setEnrolledUsers(validUsers)
         enrolledUsersRef.current = validUsers
         if (validUsers.length > 0) {
-          await buildFaceMatcher(validUsers, STRICT_DISTANCE_THRESHOLD)
+          await buildFaceMatcher(validUsers)
         }
         if (att && att.records) {
           setRecentVerifications(att.records.filter(r => r.status === 'PRESENT' || r.status === 'LATE').slice(0, 5))
@@ -230,7 +236,7 @@ export default function LiveKiosk({ onScanSuccess }) {
       const ctx = canvas.getContext('2d')
 
       const currentUsers = enrolledUsersRef.current
-      const detectedFaces = await detectAndMatchAllFaces(video, currentUsers, STRICT_DISTANCE_THRESHOLD)
+      const detectedFaces = await detectAndMatchAllFaces(video, currentUsers)
       if (!scanActiveRef.current) return
 
       if (!modelsReady && getModelStatus().modelsLoaded) {
@@ -241,56 +247,31 @@ export default function LiveKiosk({ onScanSuccess }) {
       setActiveDetections(detectedFaces)
 
       const now = Date.now()
+      const REQUIRED_CONSENSUS_FRAMES = 3
+      const verifiedIdsThisFrame = new Set()
 
       for (const face of detectedFaces) {
         const { x, y, width, height } = face.box
         const isMatched = face.matched && face.user
 
-        ctx.lineWidth = 3
-        ctx.strokeStyle = isMatched ? '#166534' : (face.ambiguous ? '#B58E43' : '#864446')
-        ctx.beginPath()
-        const radius = 8
-        ctx.moveTo(x + radius, y)
-        ctx.lineTo(x + width - radius, y)
-        ctx.quadraticCurveTo(x + width, y, x + width, y + radius)
-        ctx.lineTo(x + width, y + height - radius)
-        ctx.quadraticCurveTo(x + width, y + height, x + width - radius, y + height)
-        ctx.lineTo(x + radius, y + height)
-        ctx.quadraticCurveTo(x, y + height, x, y + height - radius)
-        ctx.lineTo(x, y + radius)
-        ctx.quadraticCurveTo(x, y, x + radius, y)
-        ctx.stroke()
-
-        const labelText = isMatched
-          ? `${face.user.full_name} (${face.confidence}%)`
-          : (face.message || 'Unknown Face')
-        ctx.font = '600 13px Inter, sans-serif'
-        const textWidth = ctx.measureText(labelText).width
-
-        ctx.fillStyle = isMatched ? '#166534' : (face.ambiguous ? '#B58E43' : '#864446')
-        ctx.fillRect(x, Math.max(0, y - 24), textWidth + 16, 24)
-
-        ctx.fillStyle = '#FFFFFF'
-        ctx.fillText(labelText, x + 8, Math.max(16, y - 7))
-
+        let burstCount = 0
         if (isMatched && face.user) {
           const uid = face.user.user_id
+          verifiedIdsThisFrame.add(uid)
           const lastCheck = cooldownMap.current.get(uid) || 0
           const cooldownTime = 10000
 
           if (now - lastCheck > cooldownTime) {
             const burst = burstMap.current.get(uid) || { count: 0, firstSeen: now }
-            if (now - burst.firstSeen > 4000) {
+            if (now - burst.firstSeen > 2500) {
               burst.count = 0
               burst.firstSeen = now
             }
             burst.count += 1
             burstMap.current.set(uid, burst)
+            burstCount = burst.count
 
-            // Instant check-in on frame 1 when distance is strongly inside match threshold (<= 0.48),
-            // otherwise require 2 quick confirming frames
-            const requiredFrames = face.distance <= 0.48 ? 1 : 2
-            if (burst.count >= requiredFrames) {
+            if (burst.count >= REQUIRED_CONSENSUS_FRAMES) {
               burstMap.current.delete(uid)
               cooldownMap.current.set(uid, now)
 
@@ -328,6 +309,43 @@ export default function LiveKiosk({ onScanSuccess }) {
               if (onScanSuccess) onScanSuccess()
             }
           }
+        }
+
+        ctx.lineWidth = 3
+        ctx.strokeStyle = isMatched ? '#166534' : (face.ambiguous ? '#B58E43' : '#864446')
+        ctx.beginPath()
+        const radius = 8
+        ctx.moveTo(x + radius, y)
+        ctx.lineTo(x + width - radius, y)
+        ctx.quadraticCurveTo(x + width, y, x + width, y + radius)
+        ctx.lineTo(x + width, y + height - radius)
+        ctx.quadraticCurveTo(x + width, y + height, x + width - radius, y + height)
+        ctx.lineTo(x + radius, y + height)
+        ctx.quadraticCurveTo(x, y + height, x, y + height - radius)
+        ctx.lineTo(x, y + radius)
+        ctx.quadraticCurveTo(x, y, x + radius, y)
+        ctx.stroke()
+
+        const lockSuffix = (isMatched && burstCount > 0 && burstCount < REQUIRED_CONSENSUS_FRAMES)
+          ? ` • Locking ${burstCount}/${REQUIRED_CONSENSUS_FRAMES}`
+          : ''
+        const labelText = isMatched
+          ? `${face.user.full_name} (${face.confidence}%)${lockSuffix}`
+          : (face.message || 'Unregistered Face')
+        ctx.font = '600 13px Inter, sans-serif'
+        const textWidth = ctx.measureText(labelText).width
+
+        ctx.fillStyle = isMatched ? '#166534' : (face.ambiguous ? '#B58E43' : '#864446')
+        ctx.fillRect(x, Math.max(0, y - 24), textWidth + 16, 24)
+
+        ctx.fillStyle = '#FFFFFF'
+        ctx.fillText(labelText, x + 8, Math.max(16, y - 7))
+      }
+
+      // Enforce true consecutive multi-frame lock: reset burst for any student not confidently verified in this frame
+      for (const trackedUid of Array.from(burstMap.current.keys())) {
+        if (!verifiedIdsThisFrame.has(trackedUid)) {
+          burstMap.current.delete(trackedUid)
         }
       }
     } finally {
@@ -643,7 +661,7 @@ export default function LiveKiosk({ onScanSuccess }) {
           </div>
 
           <div className="pt-4 border-t border-[#E6E4DD] text-xs text-[#8A867E] tabular-nums mt-4 lg:mt-0">
-            Multi-Person ResNet Embeddings &bull; Threshold: 0.54
+            Strict ResNet Consensus (3-Frame Lock) &bull; Distance Floor: {getConfiguredDistanceThreshold().toFixed(2)}
           </div>
         </div>
       </div>

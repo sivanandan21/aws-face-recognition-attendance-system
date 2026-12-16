@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { enrollStudent } from '../services/api'
+import { enrollStudent, fetchUsers } from '../services/api'
+import { buildFaceMatcher, loadModels, validateEnrollmentPhoto } from '../services/faceMatcher'
 
 const POSE_LABELS = [
   '1. Frontal Pose',
@@ -15,6 +16,8 @@ export default function Enrollment({ onComplete }) {
   const [department, setDepartment] = useState('Computer Science & Engineering')
   const [email, setEmail] = useState('')
   const [photos, setPhotos] = useState([]) // Array of base64 strings (up to 5)
+  const [existingUsers, setExistingUsers] = useState([])
+  const [validatingPhoto, setValidatingPhoto] = useState(false)
   const [loading, setLoading] = useState(false)
   const [statusMsg, setStatusMsg] = useState(null)
 
@@ -27,6 +30,17 @@ export default function Enrollment({ onComplete }) {
   const videoRef = useRef(null)
   const streamRef = useRef(null)
   const fileInputRef = useRef(null)
+
+  useEffect(() => {
+    loadModels().catch(() => {})
+    fetchUsers()
+      .then(u => {
+        const list = u || []
+        setExistingUsers(list)
+        if (list.length > 0) buildFaceMatcher(list).catch(() => {})
+      })
+      .catch(() => {})
+  }, [])
 
   useEffect(() => {
     async function getDevices() {
@@ -91,36 +105,57 @@ export default function Enrollment({ onComplete }) {
     return () => stopWebcam()
   }, [])
 
-  function snapCurrentAngle() {
+  async function snapCurrentAngle() {
     const video = videoRef.current
-    if (!video || photos.length >= 5) return
+    if (!video || photos.length >= 5 || validatingPhoto) return
 
     const canvas = document.createElement('canvas')
     canvas.width = Math.min(video.videoWidth || 640, 640)
     canvas.height = Math.round((canvas.width / (video.videoWidth || 640)) * (video.videoHeight || 480))
     const ctx = canvas.getContext('2d')
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
-    const b64 = canvas.toDataURL('image/jpeg', 0.92).split(',')[1]
+    const b64 = canvas.toDataURL('image/jpeg', 0.94).split(',')[1]
 
-    setPhotos(prev => [...prev, b64].slice(0, 5))
+    setValidatingPhoto(true)
+    setStatusMsg(null)
+    try {
+      const check = await validateEnrollmentPhoto(b64, existingUsers, userId.trim())
+      if (!check.valid) {
+        setStatusMsg({ type: 'error', text: check.error })
+        return
+      }
+      setPhotos(prev => [...prev, b64].slice(0, 5))
+    } finally {
+      setValidatingPhoto(false)
+    }
   }
 
-  function handleFileUpload(e) {
+  async function handleFileUpload(e) {
     const files = Array.from(e.target.files)
+    e.target.value = ''
     if (!files.length) return
 
-    files.forEach(file => {
-      if (photos.length >= 5) return
-      const reader = new FileReader()
-      reader.onload = ev => {
-        const b64 = ev.target.result.split(',')[1]
-        setPhotos(prev => {
-          if (prev.length >= 5) return prev
-          return [...prev, b64]
+    setValidatingPhoto(true)
+    setStatusMsg(null)
+    try {
+      for (const file of files) {
+        if (photos.length >= 5) break
+        const b64 = await new Promise((resolve, reject) => {
+          const reader = new FileReader()
+          reader.onload = ev => resolve(ev.target.result.split(',')[1])
+          reader.onerror = reject
+          reader.readAsDataURL(file)
         })
+        const check = await validateEnrollmentPhoto(b64, existingUsers, userId.trim())
+        if (!check.valid) {
+          setStatusMsg({ type: 'error', text: `${file.name}: ${check.error}` })
+          continue
+        }
+        setPhotos(prev => (prev.length >= 5 ? prev : [...prev, b64]).slice(0, 5))
       }
-      reader.readAsDataURL(file)
-    })
+    } finally {
+      setValidatingPhoto(false)
+    }
   }
 
   function removePhoto(idx) {
@@ -422,10 +457,10 @@ export default function Enrollment({ onComplete }) {
               <button
                 type="button"
                 onClick={snapCurrentAngle}
-                disabled={photos.length >= 5}
-                className="absolute bottom-3 bg-[#141413]/90 hover:bg-black text-white text-xs font-semibold px-4 py-1.5 rounded-full border border-white/20 shadow-md backdrop-blur-sm"
+                disabled={photos.length >= 5 || validatingPhoto}
+                className="absolute bottom-3 bg-[#141413]/90 hover:bg-black text-white text-xs font-semibold px-4 py-1.5 rounded-full border border-white/20 shadow-md backdrop-blur-sm disabled:opacity-60"
               >
-                📸 Snap Pose ({photos.length + 1}/5)
+                {validatingPhoto ? 'Validating Face Quality...' : `📸 Snap Pose (${photos.length + 1}/5)`}
               </button>
             </div>
           )}
