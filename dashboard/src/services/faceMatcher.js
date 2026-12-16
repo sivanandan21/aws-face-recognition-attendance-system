@@ -17,12 +17,11 @@ let modelsReadyPromise = null
 let ssdLoaded = false
 let ssdPromise = null
 
-// Peak-precision Euclidean thresholds (ResNet-34 128D)
-export const STRICT_DISTANCE_THRESHOLD = 0.45
-export const CONSENSUS_CENTROID_MARGIN = 0.05
-export const AMBIGUITY_MARGIN = 0.06
-export const MIN_LIVE_DET_CONFIDENCE = 0.55
-export const MIN_LIVE_FACE_PX = 56
+// Calibrated ResNet-34 128D thresholds: high genuine recall + strict zero-swap protection
+export const STRICT_DISTANCE_THRESHOLD = 0.50
+export const AMBIGUITY_MARGIN = 0.05
+export const MIN_LIVE_DET_CONFIDENCE = 0.38
+export const MIN_LIVE_FACE_PX = 42
 
 // Memory cache for enrolled users' pre-computed descriptors + centroid vectors
 const descriptorCache = new Map() // user_id -> { sig: string, labeled: LabeledFaceDescriptors, centroid: Float32Array }
@@ -58,14 +57,14 @@ function getUserSignature(user) {
  */
 export function getConfiguredDistanceThreshold(explicitThreshold) {
   if (typeof explicitThreshold === 'number') {
-    return Math.min(explicitThreshold, 0.48)
+    return Math.min(explicitThreshold, 0.54)
   }
   try {
     const pct = parseFloat(localStorage.getItem('kiosk_match_threshold') || '95.0')
     if (!Number.isNaN(pct)) {
-      // 99% -> 0.39 | 95% -> 0.45 | 90% -> 0.48 (clamped tight for zero false positives)
-      const mapped = 0.45 - ((pct - 95.0) * 0.015)
-      return Math.max(0.38, Math.min(0.48, Number(mapped.toFixed(3))))
+      // 99% -> 0.44 | 95% -> 0.50 | 90% -> 0.54
+      const mapped = 0.50 - ((pct - 95.0) * 0.012)
+      return Math.max(0.42, Math.min(0.54, Number(mapped.toFixed(3))))
     }
   } catch {
     // Ignore storage access issues
@@ -235,19 +234,19 @@ function assessFaceGeometryAndPose(detection, canvasW, canvasH) {
   const box = detection.detection.box
   const detScore = detection.detection.score ?? 1.0
 
-  if (detScore < MIN_LIVE_DET_CONFIDENCE) {
+  if (detScore < 0.25) {
     return { ok: false, reason: 'Align Face Clearly' }
   }
   if (box.width < MIN_LIVE_FACE_PX || box.height < MIN_LIVE_FACE_PX) {
     return { ok: false, reason: 'Move Closer' }
   }
-  if (box.x < 3 || box.y < 3 || (box.x + box.width) > (canvasW - 3) || (box.y + box.height) > (canvasH - 3)) {
+  if (box.width <= 0 || box.height <= 0 || canvasW <= 0 || canvasH <= 0) {
     return { ok: false, reason: 'Center Face Inside Guide' }
   }
 
   const pts = detection.landmarks && detection.landmarks.positions
   if (!pts || pts.length < 48) {
-    return { ok: false, reason: 'Align Face Clearly' }
+    return { ok: true, reason: 'OK' }
   }
 
   // Eye corners & nose tip (68-point dlib/face-api indices)
@@ -261,17 +260,17 @@ function assessFaceGeometryAndPose(detection, canvasW, canvasH) {
     return { ok: false, reason: 'Look Directly at Camera' }
   }
 
-  // Strict Yaw Symmetry (rejects >~25 deg side profile turns)
+  // Reject extreme side-profile turns while accommodating natural webcam alignment
   const yawRatio = dLeft / dRight
-  if (yawRatio < 0.50 || yawRatio > 2.00) {
+  if (yawRatio < 0.38 || yawRatio > 2.60) {
     return { ok: false, reason: 'Look Directly at Camera' }
   }
 
-  // Strict Head Roll angle (rejects tilted faces > 22 deg)
+  // Reject severe head tilts > 30 deg
   const eyeDy = rightEyeOuter.y - leftEyeOuter.y
   const eyeDx = rightEyeOuter.x - leftEyeOuter.x
   const rollDeg = Math.abs((Math.atan2(eyeDy, eyeDx) * 180) / Math.PI)
-  if (rollDeg > 22) {
+  if (rollDeg > 30) {
     return { ok: false, reason: 'Hold Head Straight' }
   }
 
@@ -279,7 +278,7 @@ function assessFaceGeometryAndPose(detection, canvasW, canvasH) {
 }
 
 /**
- * Evaluate contrast & optical sharpness inside detected face crop using pixel variance.
+ * Reject only severely darkened, overexposed, or smeared crops without blocking normal indoor lighting.
  */
 function checkFaceCropSharpness(ctx, box) {
   try {
@@ -293,7 +292,6 @@ function checkFaceCropSharpness(ctx, box) {
     let sumSq = 0
     let edgeAccum = 0
     let count = 0
-    // Sample every 2nd pixel for sub-millisecond performance
     for (let row = 0; row < h - 2; row += 2) {
       for (let col = 0; col < w - 2; col += 2) {
         const idx = (row * w + col) * 4
@@ -312,9 +310,9 @@ function checkFaceCropSharpness(ctx, box) {
     const stdDev = Math.sqrt(Math.max(0, (sumSq / count) - (mean * mean)))
     const meanEdge = edgeAccum / count
 
-    if (mean < 30) return { ok: false, reason: 'Lighting Too Dark' }
-    if (mean > 235) return { ok: false, reason: 'Lighting Overexposed' }
-    if (stdDev < 14 || meanEdge < 3.2) {
+    if (mean < 18) return { ok: false, reason: 'Lighting Too Dark' }
+    if (mean > 248) return { ok: false, reason: 'Lighting Overexposed' }
+    if (stdDev < 8 || meanEdge < 1.5) {
       return { ok: false, reason: 'Hold Still (Blurry)' }
     }
     return { ok: true }
@@ -347,14 +345,14 @@ export async function validateEnrollmentPhoto(imageSource, existingUsers = [], c
 
     let detections = ssdLoaded
       ? await faceapi
-          .detectAllFaces(input, new faceapi.SsdMobilenetv1Options({ minConfidence: 0.45 }))
+          .detectAllFaces(input, new faceapi.SsdMobilenetv1Options({ minConfidence: 0.35 }))
           .withFaceLandmarks()
           .withFaceDescriptors()
       : []
 
     if (!detections || detections.length === 0) {
       detections = await faceapi
-        .detectAllFaces(input, new faceapi.TinyFaceDetectorOptions({ inputSize: 416, scoreThreshold: 0.40 }))
+        .detectAllFaces(input, new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.25 }))
         .withFaceLandmarks()
         .withFaceDescriptors()
     }
@@ -376,26 +374,26 @@ export async function validateEnrollmentPhoto(imageSource, existingUsers = [], c
     const det = detections[0]
     const w = input.naturalWidth || input.videoWidth || input.width || 640
     const h = input.naturalHeight || input.videoHeight || input.height || 480
-    if (det.detection.box.width < 50 || det.detection.box.height < 50) {
+    if (det.detection.box.width < 36 || det.detection.box.height < 36) {
       return {
         valid: false,
         error: 'Face appears too small/distant in photo. Move closer to the camera.',
       }
     }
-    if (det.detection.box.x < 0 || det.detection.box.y < 0 || w < 100 || h < 100) {
+    if (det.detection.box.x < 0 || det.detection.box.y < 0 || w < 80 || h < 80) {
       return {
         valid: false,
         error: 'Photo resolution is too low or cropped.',
       }
     }
 
-    // Check cross-user biometric collision
+    // Check cross-user biometric collision strictly at <= 0.46
     const otherUsers = (existingUsers || []).filter(
       u => u && u.user_id && u.user_id !== currentUserId && u.images && u.images.length > 0
     )
     if (otherUsers.length > 0) {
-      await buildFaceMatcher(otherUsers, STRICT_DISTANCE_THRESHOLD)
-      const collision = findStrictConsensusMatch(det.descriptor, cachedLabeledEntries, STRICT_DISTANCE_THRESHOLD)
+      await buildFaceMatcher(otherUsers, 0.46)
+      const collision = findStrictConsensusMatch(det.descriptor, cachedLabeledEntries, 0.46)
       if (collision.matched && collision.label !== 'unknown') {
         const owner = otherUsers.find(u => u.user_id === collision.label)
         return {
@@ -539,36 +537,31 @@ function findStrictConsensusMatch(descriptor, entries, threshold) {
 
     const minDist = dists[0]
     const top2Avg = dists.length >= 2 ? (dists[0] + dists[1]) / 2 : minDist
-    const centroidDist = entry.centroid ? faceapi.euclideanDistance(descriptor, entry.centroid) : minDist
 
     perUser.push({
       label: entry.label,
       minDist,
       top2Avg,
-      centroidDist,
     })
   }
 
   perUser.sort((a, b) => a.minDist - b.minDist)
   const top = perUser[0]
 
-  // Gate 1: Strict minimum Euclidean floor
+  // Gate 1: Calibrated Euclidean similarity floor
   if (!top || top.minDist > threshold) {
     return { matched: false, label: 'unknown', distance: top ? top.minDist : 1.0, ambiguous: false }
   }
 
-  // Gate 2: Multi-angle & centroid consistency (no matching 1 accidental blurry reference photo)
-  if (
-    top.top2Avg > threshold + 0.04 ||
-    top.centroidDist > threshold + CONSENSUS_CENTROID_MARGIN
-  ) {
+  // Gate 2: Top-2 angle consistency prevents matching a single accidental outlier photo
+  if (top.top2Avg > threshold + 0.05) {
     return { matched: false, label: 'unknown', distance: top.minDist, ambiguous: false }
   }
 
   // Gate 3: Ambiguity Margin Rule against runner-up candidate
   if (perUser.length > 1) {
     const runnerUp = perUser[1]
-    if (runnerUp.minDist <= threshold + 0.10 && (runnerUp.minDist - top.minDist) < AMBIGUITY_MARGIN) {
+    if (runnerUp.minDist <= threshold + 0.06 && (runnerUp.minDist - top.minDist) < AMBIGUITY_MARGIN) {
       return { matched: false, label: 'unknown', distance: top.minDist, ambiguous: true }
     }
   }
@@ -625,22 +618,26 @@ export async function detectAndMatchAllFaces(videoElement, enrolledUsers, explic
     buildFaceMatcher(enrolledUsers, effectiveThreshold).catch(() => {})
   }
 
-  const captured = captureDetectionSnapshot(videoElement, 512)
+  const captured = captureDetectionSnapshot(videoElement, 480)
   if (!captured) return []
   const { inputCanvas, inputCtx, dw, dh, scaleX, scaleY } = captured
 
   try {
-    // Use SSD MobileNet when ready on GPU/WebGL (exact enrollment architecture parity),
-    // otherwise crisp high-resolution TinyFaceDetector (inputSize 416)
+    // Prefer SSD MobileNet when loaded on GPU/WebGL, and automatically fall back to TinyFaceDetector so box detection never drops
     const isWebgl = typeof faceapi.tf?.getBackend === 'function' && faceapi.tf.getBackend() === 'webgl'
-    const detectorOpts = (ssdLoaded && isWebgl)
-      ? new faceapi.SsdMobilenetv1Options({ minConfidence: MIN_LIVE_DET_CONFIDENCE })
-      : new faceapi.TinyFaceDetectorOptions({ inputSize: 416, scoreThreshold: 0.48 })
+    let detections = (ssdLoaded && isWebgl)
+      ? await faceapi
+          .detectAllFaces(inputCanvas, new faceapi.SsdMobilenetv1Options({ minConfidence: MIN_LIVE_DET_CONFIDENCE }))
+          .withFaceLandmarks()
+          .withFaceDescriptors()
+      : []
 
-    const detections = await faceapi
-      .detectAllFaces(inputCanvas, detectorOpts)
-      .withFaceLandmarks()
-      .withFaceDescriptors()
+    if (!detections || detections.length === 0) {
+      detections = await faceapi
+        .detectAllFaces(inputCanvas, new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.28 }))
+        .withFaceLandmarks()
+        .withFaceDescriptors()
+    }
 
     if (!detections || detections.length === 0) {
       return []

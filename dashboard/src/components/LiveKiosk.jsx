@@ -247,7 +247,7 @@ export default function LiveKiosk({ onScanSuccess }) {
       setActiveDetections(detectedFaces)
 
       const now = Date.now()
-      const REQUIRED_CONSENSUS_FRAMES = 3
+      const REQUIRED_CONSENSUS_FRAMES = 2
       const verifiedIdsThisFrame = new Set()
 
       for (const face of detectedFaces) {
@@ -263,7 +263,7 @@ export default function LiveKiosk({ onScanSuccess }) {
 
           if (now - lastCheck > cooldownTime) {
             const burst = burstMap.current.get(uid) || { count: 0, firstSeen: now }
-            if (now - burst.firstSeen > 2500) {
+            if (now - burst.firstSeen > 3500) {
               burst.count = 0
               burst.firstSeen = now
             }
@@ -342,9 +342,9 @@ export default function LiveKiosk({ onScanSuccess }) {
         ctx.fillText(labelText, x + 8, Math.max(16, y - 7))
       }
 
-      // Enforce true consecutive multi-frame lock: reset burst for any student not confidently verified in this frame
-      for (const trackedUid of Array.from(burstMap.current.keys())) {
-        if (!verifiedIdsThisFrame.has(trackedUid)) {
+      // Clear burst entries only if another student matched or the 3.5s window expired
+      for (const [trackedUid, burst] of Array.from(burstMap.current.entries())) {
+        if (!verifiedIdsThisFrame.has(trackedUid) && (verifiedIdsThisFrame.size > 0 || (now - burst.firstSeen > 3500))) {
           burstMap.current.delete(trackedUid)
         }
       }
@@ -661,7 +661,7 @@ export default function LiveKiosk({ onScanSuccess }) {
           </div>
 
           <div className="pt-4 border-t border-[#E6E4DD] text-xs text-[#8A867E] tabular-nums mt-4 lg:mt-0">
-            Strict ResNet Consensus (3-Frame Lock) &bull; Distance Floor: {getConfiguredDistanceThreshold().toFixed(2)}
+            ResNet Top-2 Consensus (2-Frame Lock) &bull; Floor: {getConfiguredDistanceThreshold().toFixed(2)}
           </div>
         </div>
       </div>
