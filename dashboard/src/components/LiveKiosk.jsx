@@ -247,7 +247,7 @@ export default function LiveKiosk({ onScanSuccess }) {
       setActiveDetections(detectedFaces)
 
       const now = Date.now()
-      const REQUIRED_CONSENSUS_FRAMES = 2
+      const REQUIRED_CONSENSUS_FRAMES = 3
       const verifiedIdsThisFrame = new Set()
 
       for (const face of detectedFaces) {
@@ -255,15 +255,18 @@ export default function LiveKiosk({ onScanSuccess }) {
         const isMatched = face.matched && face.user
 
         let burstCount = 0
+        let isConfirmedMatch = false
         if (isMatched && face.user) {
           const uid = face.user.user_id
           verifiedIdsThisFrame.add(uid)
           const lastCheck = cooldownMap.current.get(uid) || 0
           const cooldownTime = 10000
 
-          if (now - lastCheck > cooldownTime) {
+          if (now - lastCheck <= cooldownTime) {
+            isConfirmedMatch = true
+          } else {
             const burst = burstMap.current.get(uid) || { count: 0, firstSeen: now }
-            if (now - burst.firstSeen > 3500) {
+            if (now - burst.firstSeen > 2200) {
               burst.count = 0
               burst.firstSeen = now
             }
@@ -272,6 +275,7 @@ export default function LiveKiosk({ onScanSuccess }) {
             burstCount = burst.count
 
             if (burst.count >= REQUIRED_CONSENSUS_FRAMES) {
+              isConfirmedMatch = true
               burstMap.current.delete(uid)
               cooldownMap.current.set(uid, now)
 
@@ -312,7 +316,7 @@ export default function LiveKiosk({ onScanSuccess }) {
         }
 
         ctx.lineWidth = 3
-        ctx.strokeStyle = isMatched ? '#166534' : (face.ambiguous ? '#B58E43' : '#864446')
+        ctx.strokeStyle = isConfirmedMatch ? '#166534' : ((isMatched || face.ambiguous) ? '#B58E43' : '#864446')
         ctx.beginPath()
         const radius = 8
         ctx.moveTo(x + radius, y)
@@ -326,25 +330,24 @@ export default function LiveKiosk({ onScanSuccess }) {
         ctx.quadraticCurveTo(x, y, x + radius, y)
         ctx.stroke()
 
-        const lockSuffix = (isMatched && burstCount > 0 && burstCount < REQUIRED_CONSENSUS_FRAMES)
-          ? ` • Locking ${burstCount}/${REQUIRED_CONSENSUS_FRAMES}`
-          : ''
-        const labelText = isMatched
-          ? `${face.user.full_name} (${face.confidence}%)${lockSuffix}`
-          : (face.message || 'Unregistered Face')
+        const labelText = isConfirmedMatch
+          ? `${face.user.full_name} (${face.confidence}%)`
+          : (isMatched
+              ? `Verifying ${face.user.full_name} (${burstCount}/${REQUIRED_CONSENSUS_FRAMES})...`
+              : (face.message || 'Unregistered Face'))
         ctx.font = '600 13px Inter, sans-serif'
         const textWidth = ctx.measureText(labelText).width
 
-        ctx.fillStyle = isMatched ? '#166534' : (face.ambiguous ? '#B58E43' : '#864446')
+        ctx.fillStyle = isConfirmedMatch ? '#166534' : ((isMatched || face.ambiguous) ? '#B58E43' : '#864446')
         ctx.fillRect(x, Math.max(0, y - 24), textWidth + 16, 24)
 
         ctx.fillStyle = '#FFFFFF'
         ctx.fillText(labelText, x + 8, Math.max(16, y - 7))
       }
 
-      // Clear burst entries only if another student matched or the 3.5s window expired
-      for (const [trackedUid, burst] of Array.from(burstMap.current.entries())) {
-        if (!verifiedIdsThisFrame.has(trackedUid) && (verifiedIdsThisFrame.size > 0 || (now - burst.firstSeen > 3500))) {
+      // Enforce consecutive-frame verification: clear any tracked candidate absent from this frame
+      for (const trackedUid of Array.from(burstMap.current.keys())) {
+        if (!verifiedIdsThisFrame.has(trackedUid)) {
           burstMap.current.delete(trackedUid)
         }
       }

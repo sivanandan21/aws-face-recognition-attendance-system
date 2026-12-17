@@ -17,11 +17,11 @@ let modelsReadyPromise = null
 let ssdLoaded = false
 let ssdPromise = null
 
-// Calibrated ResNet-34 128D thresholds: responsive genuine recognition + lightweight ambiguity check
-export const STRICT_DISTANCE_THRESHOLD = 0.66
-export const AMBIGUITY_MARGIN = 0.01
-export const MIN_LIVE_DET_CONFIDENCE = 0.22
-export const MIN_LIVE_FACE_PX = 24
+// Calibrated ResNet-34 128D thresholds: strict zero-swap protection + steady genuine recall
+export const STRICT_DISTANCE_THRESHOLD = 0.51
+export const AMBIGUITY_MARGIN = 0.045
+export const MIN_LIVE_DET_CONFIDENCE = 0.25
+export const MIN_LIVE_FACE_PX = 32
 const DESCRIPTOR_CACHE_VERSION = 'v4-tiny416'
 
 // Memory cache for enrolled users' pre-computed descriptors + centroid vectors
@@ -54,18 +54,18 @@ function getUserSignature(user) {
 }
 
 /**
- * Resolve effective distance threshold coupled to Admin Settings slider (default 95% -> 0.66).
+ * Resolve effective distance threshold coupled to Admin Settings slider (default 95% -> 0.51).
  */
 export function getConfiguredDistanceThreshold(explicitThreshold) {
   if (typeof explicitThreshold === 'number') {
-    return Math.min(explicitThreshold, 0.74)
+    return Math.min(explicitThreshold, 0.57)
   }
   try {
     const pct = parseFloat(localStorage.getItem('kiosk_match_threshold') || '95.0')
     if (!Number.isNaN(pct)) {
-      // 99% -> 0.62 | 95% -> 0.66 | 90% -> 0.71 | 80% -> 0.74
-      const mapped = 0.66 - ((pct - 95.0) * 0.01)
-      return Math.max(0.60, Math.min(0.74, Number(mapped.toFixed(3))))
+      // 99% -> 0.45 | 95% -> 0.51 | 90% -> 0.55 | 80% -> 0.57
+      const mapped = 0.51 - ((pct - 95.0) * 0.015)
+      return Math.max(0.44, Math.min(0.57, Number(mapped.toFixed(3))))
     }
   } catch {
     // Ignore storage access issues
@@ -242,7 +242,7 @@ function assessFaceGeometryAndPose(detection, canvasW, canvasH) {
   const box = detection.detection.box
   const detScore = detection.detection.score ?? 1.0
 
-  if (detScore < 0.12) {
+  if (detScore < 0.22) {
     return { ok: false, reason: 'Align Face Clearly' }
   }
   if (box.width < MIN_LIVE_FACE_PX || box.height < MIN_LIVE_FACE_PX) {
@@ -265,20 +265,20 @@ function assessFaceGeometryAndPose(detection, canvasW, canvasH) {
   const dLeft = Math.hypot(noseTip.x - leftEyeOuter.x, noseTip.y - leftEyeOuter.y)
   const dRight = Math.hypot(noseTip.x - rightEyeOuter.x, noseTip.y - rightEyeOuter.y)
   if (dLeft <= 1 || dRight <= 1) {
-    return { ok: true, reason: 'OK' }
-  }
-
-  // Allow natural webcam turns while only filtering extreme 90-deg side views
-  const yawRatio = dLeft / dRight
-  if (yawRatio < 0.18 || yawRatio > 5.5) {
     return { ok: false, reason: 'Look Directly at Camera' }
   }
 
-  // Reject only extreme head tilts > 55 deg
+  // Reject extreme side profiles while allowing natural camera head turns (ResNet aligns via 68 landmarks)
+  const yawRatio = dLeft / dRight
+  if (yawRatio < 0.24 || yawRatio > 4.2) {
+    return { ok: false, reason: 'Look Directly at Camera' }
+  }
+
+  // Reject severe head tilts > 42 deg
   const eyeDy = rightEyeOuter.y - leftEyeOuter.y
   const eyeDx = rightEyeOuter.x - leftEyeOuter.x
   const rollDeg = Math.abs((Math.atan2(eyeDy, eyeDx) * 180) / Math.PI)
-  if (rollDeg > 55) {
+  if (rollDeg > 42) {
     return { ok: false, reason: 'Hold Head Straight' }
   }
 
@@ -318,9 +318,9 @@ function checkFaceCropSharpness(ctx, box) {
     const stdDev = Math.sqrt(Math.max(0, (sumSq / count) - (mean * mean)))
     const meanEdge = edgeAccum / count
 
-    if (mean < 5) return { ok: false, reason: 'Lighting Too Dark' }
-    if (mean > 254) return { ok: false, reason: 'Lighting Overexposed' }
-    if (stdDev < 2.5 || meanEdge < 0.35) {
+    if (mean < 12) return { ok: false, reason: 'Lighting Too Dark' }
+    if (mean > 250) return { ok: false, reason: 'Lighting Overexposed' }
+    if (stdDev < 5 || meanEdge < 0.8) {
       return { ok: false, reason: 'Hold Still (Blurry)' }
     }
     return { ok: true }
@@ -581,31 +581,37 @@ function findStrictConsensusMatch(descriptor, entries, threshold) {
 
     const minDist = dists[0]
     const top2Avg = dists.length >= 2 ? (dists[0] + dists[1]) / 2 : minDist
+    const centroidDist = entry.centroid
+      ? faceapi.euclideanDistance(descriptor, entry.centroid)
+      : top2Avg
 
     perUser.push({
       label: entry.label,
       minDist,
       top2Avg,
+      centroidDist,
       descriptors: entry.descriptors,
-      orderScore: minDist + (top2Avg * 0.15),
+      rankScore: (0.60 * minDist) + (0.25 * top2Avg) + (0.15 * centroidDist),
     })
   }
 
-  // Sort by closest enrolled photo (with light top-2 tiebreak) so newly added photos win immediately
-  perUser.sort((a, b) => (
-    Math.abs(a.minDist - b.minDist) < 0.015 ? a.orderScore - b.orderScore : a.minDist - b.minDist
-  ))
+  perUser.sort((a, b) => a.rankScore - b.rankScore)
   const top = perUser[0]
 
-  // Primary calibrated Euclidean similarity check
+  // Gate 1: Calibrated Euclidean similarity floor
   if (!top || top.minDist > threshold) {
     return { matched: false, label: 'unknown', distance: top ? top.minDist : 1.0, ambiguous: false }
   }
 
-  // Only flag weak borderline ties between two genuinely distinct students
-  if (perUser.length > 1 && top.minDist > 0.60) {
+  // Gate 2: Multi-photo & centroid consensus prevents a single stray photo from matching wrong classmate
+  if (top.minDist > 0.40 && (top.top2Avg > threshold + 0.025 || top.centroidDist > threshold + 0.05)) {
+    return { matched: false, label: 'unknown', distance: top.minDist, ambiguous: false }
+  }
+
+  // Gate 3: Runner-Up Ambiguity Margin Guard against close lookalikes or mixed profiles
+  if (perUser.length > 1 && top.minDist > 0.38) {
     const runnerUp = perUser[1]
-    if (runnerUp.minDist <= threshold && (runnerUp.minDist - top.minDist) < AMBIGUITY_MARGIN) {
+    if (runnerUp.minDist <= threshold + 0.05 && (runnerUp.rankScore - top.rankScore) < AMBIGUITY_MARGIN) {
       let minCross = 1.0
       for (const d1 of top.descriptors) {
         for (const d2 of runnerUp.descriptors) {
@@ -613,7 +619,7 @@ function findStrictConsensusMatch(descriptor, entries, threshold) {
           if (cd < minCross) minCross = cd
         }
       }
-      if (minCross >= 0.50) {
+      if (minCross >= 0.36) {
         return { matched: false, label: 'unknown', distance: top.minDist, ambiguous: true }
       }
     }
@@ -708,18 +714,11 @@ export async function detectAndMatchAllFaces(videoElement, enrolledUsers, explic
   const { inputCanvas, inputCtx, dw, dh, scaleX, scaleY } = captured
 
   try {
-    // Use TinyFaceDetector (416px then 320px for close-up webcams), falling back to SSD if needed
+    // Use TinyFaceDetector (416px) at balanced confidence so blurred/distant fragments don't produce noisy embeddings
     let detections = await faceapi
-      .detectAllFaces(inputCanvas, new faceapi.TinyFaceDetectorOptions({ inputSize: 416, scoreThreshold: 0.18 }))
+      .detectAllFaces(inputCanvas, new faceapi.TinyFaceDetectorOptions({ inputSize: 416, scoreThreshold: 0.25 }))
       .withFaceLandmarks()
       .withFaceDescriptors()
-
-    if (!detections || detections.length === 0) {
-      detections = await faceapi
-        .detectAllFaces(inputCanvas, new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.16 }))
-        .withFaceLandmarks()
-        .withFaceDescriptors()
-    }
 
     if ((!detections || detections.length === 0) && ssdLoaded) {
       detections = await faceapi
