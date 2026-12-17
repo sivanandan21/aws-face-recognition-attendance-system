@@ -18,10 +18,10 @@ let ssdLoaded = false
 let ssdPromise = null
 
 // Calibrated ResNet-34 128D thresholds: responsive genuine recognition + lightweight ambiguity check
-export const STRICT_DISTANCE_THRESHOLD = 0.60
-export const AMBIGUITY_MARGIN = 0.015
-export const MIN_LIVE_DET_CONFIDENCE = 0.28
-export const MIN_LIVE_FACE_PX = 28
+export const STRICT_DISTANCE_THRESHOLD = 0.66
+export const AMBIGUITY_MARGIN = 0.01
+export const MIN_LIVE_DET_CONFIDENCE = 0.22
+export const MIN_LIVE_FACE_PX = 24
 const DESCRIPTOR_CACHE_VERSION = 'v4-tiny416'
 
 // Memory cache for enrolled users' pre-computed descriptors + centroid vectors
@@ -54,18 +54,18 @@ function getUserSignature(user) {
 }
 
 /**
- * Resolve effective distance threshold coupled to Admin Settings slider (default 95% -> 0.60).
+ * Resolve effective distance threshold coupled to Admin Settings slider (default 95% -> 0.66).
  */
 export function getConfiguredDistanceThreshold(explicitThreshold) {
   if (typeof explicitThreshold === 'number') {
-    return Math.min(explicitThreshold, 0.68)
+    return Math.min(explicitThreshold, 0.74)
   }
   try {
     const pct = parseFloat(localStorage.getItem('kiosk_match_threshold') || '95.0')
     if (!Number.isNaN(pct)) {
-      // 99% -> 0.56 | 95% -> 0.60 | 90% -> 0.65 | 80% -> 0.68
-      const mapped = 0.60 - ((pct - 95.0) * 0.01)
-      return Math.max(0.55, Math.min(0.68, Number(mapped.toFixed(3))))
+      // 99% -> 0.62 | 95% -> 0.66 | 90% -> 0.71 | 80% -> 0.74
+      const mapped = 0.66 - ((pct - 95.0) * 0.01)
+      return Math.max(0.60, Math.min(0.74, Number(mapped.toFixed(3))))
     }
   } catch {
     // Ignore storage access issues
@@ -242,7 +242,7 @@ function assessFaceGeometryAndPose(detection, canvasW, canvasH) {
   const box = detection.detection.box
   const detScore = detection.detection.score ?? 1.0
 
-  if (detScore < 0.15) {
+  if (detScore < 0.12) {
     return { ok: false, reason: 'Align Face Clearly' }
   }
   if (box.width < MIN_LIVE_FACE_PX || box.height < MIN_LIVE_FACE_PX) {
@@ -270,15 +270,15 @@ function assessFaceGeometryAndPose(detection, canvasW, canvasH) {
 
   // Allow natural webcam turns while only filtering extreme 90-deg side views
   const yawRatio = dLeft / dRight
-  if (yawRatio < 0.22 || yawRatio > 4.5) {
+  if (yawRatio < 0.18 || yawRatio > 5.5) {
     return { ok: false, reason: 'Look Directly at Camera' }
   }
 
-  // Reject only extreme head tilts > 45 deg
+  // Reject only extreme head tilts > 55 deg
   const eyeDy = rightEyeOuter.y - leftEyeOuter.y
   const eyeDx = rightEyeOuter.x - leftEyeOuter.x
   const rollDeg = Math.abs((Math.atan2(eyeDy, eyeDx) * 180) / Math.PI)
-  if (rollDeg > 45) {
+  if (rollDeg > 55) {
     return { ok: false, reason: 'Hold Head Straight' }
   }
 
@@ -318,9 +318,9 @@ function checkFaceCropSharpness(ctx, box) {
     const stdDev = Math.sqrt(Math.max(0, (sumSq / count) - (mean * mean)))
     const meanEdge = edgeAccum / count
 
-    if (mean < 8) return { ok: false, reason: 'Lighting Too Dark' }
-    if (mean > 253) return { ok: false, reason: 'Lighting Overexposed' }
-    if (stdDev < 4 || meanEdge < 0.6) {
+    if (mean < 5) return { ok: false, reason: 'Lighting Too Dark' }
+    if (mean > 254) return { ok: false, reason: 'Lighting Overexposed' }
+    if (stdDev < 2.5 || meanEdge < 0.35) {
       return { ok: false, reason: 'Hold Still (Blurry)' }
     }
     return { ok: true }
@@ -441,9 +441,16 @@ export async function extractFaceDescriptor(imageSource) {
   try {
     // Use TinyFaceDetector (416px) primarily so enrollment & live camera share identical face boxes
     let detections = await faceapi
-      .detectAllFaces(input, new faceapi.TinyFaceDetectorOptions({ inputSize: 416, scoreThreshold: 0.25 }))
+      .detectAllFaces(input, new faceapi.TinyFaceDetectorOptions({ inputSize: 416, scoreThreshold: 0.18 }))
       .withFaceLandmarks()
       .withFaceDescriptors()
+
+    if (!detections || detections.length === 0) {
+      detections = await faceapi
+        .detectAllFaces(input, new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.16 }))
+        .withFaceLandmarks()
+        .withFaceDescriptors()
+    }
 
     if (!detections || detections.length === 0) {
       if (!ssdLoaded) {
@@ -596,7 +603,7 @@ function findStrictConsensusMatch(descriptor, entries, threshold) {
   }
 
   // Only flag weak borderline ties between two genuinely distinct students
-  if (perUser.length > 1 && top.minDist > 0.52) {
+  if (perUser.length > 1 && top.minDist > 0.60) {
     const runnerUp = perUser[1]
     if (runnerUp.minDist <= threshold && (runnerUp.minDist - top.minDist) < AMBIGUITY_MARGIN) {
       let minCross = 1.0
@@ -606,7 +613,7 @@ function findStrictConsensusMatch(descriptor, entries, threshold) {
           if (cd < minCross) minCross = cd
         }
       }
-      if (minCross >= 0.48) {
+      if (minCross >= 0.50) {
         return { matched: false, label: 'unknown', distance: top.minDist, ambiguous: true }
       }
     }
@@ -664,16 +671,55 @@ export async function detectAndMatchAllFaces(videoElement, enrolledUsers, explic
     buildFaceMatcher(enrolledUsers, effectiveThreshold).catch(() => {})
   }
 
+  // Bootstrap from persisted descriptor & metadata caches so recognition works before the full roster finishes syncing
+  if (cachedLabeledEntries.length === 0) {
+    loadCachedDescriptors()
+    if (descriptorCache.size > 0) {
+      const seeded = []
+      descriptorCache.forEach((val, uid) => {
+        if (val?.labeled?.descriptors?.length) {
+          seeded.push({
+            label: uid,
+            descriptors: val.labeled.descriptors,
+            centroid: val.centroid || computeNormalizedCentroid(val.labeled.descriptors),
+            labeled: val.labeled,
+          })
+        }
+      })
+      if (seeded.length > 0) cachedLabeledEntries = seeded
+    }
+  }
+
+  let effectiveRoster = enrolledUsers || []
+  if (effectiveRoster.length === 0) {
+    try {
+      const rawMeta = localStorage.getItem('smart_attendance_users_meta') || localStorage.getItem('smart_attendance_users')
+      if (rawMeta) {
+        const parsedMeta = JSON.parse(rawMeta)
+        if (Array.isArray(parsedMeta)) effectiveRoster = parsedMeta
+      }
+    } catch {
+      // Ignore storage read errors
+    }
+  }
+
   const captured = captureDetectionSnapshot(videoElement, 480)
   if (!captured) return []
   const { inputCanvas, inputCtx, dw, dh, scaleX, scaleY } = captured
 
   try {
-    // Use TinyFaceDetector (416px) primarily to match enrollment descriptors identically
+    // Use TinyFaceDetector (416px then 320px for close-up webcams), falling back to SSD if needed
     let detections = await faceapi
-      .detectAllFaces(inputCanvas, new faceapi.TinyFaceDetectorOptions({ inputSize: 416, scoreThreshold: 0.25 }))
+      .detectAllFaces(inputCanvas, new faceapi.TinyFaceDetectorOptions({ inputSize: 416, scoreThreshold: 0.18 }))
       .withFaceLandmarks()
       .withFaceDescriptors()
+
+    if (!detections || detections.length === 0) {
+      detections = await faceapi
+        .detectAllFaces(inputCanvas, new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.16 }))
+        .withFaceLandmarks()
+        .withFaceDescriptors()
+    }
 
     if ((!detections || detections.length === 0) && ssdLoaded) {
       detections = await faceapi
@@ -686,7 +732,7 @@ export async function detectAndMatchAllFaces(videoElement, enrolledUsers, explic
       return []
     }
 
-    const isWarmingMatcher = Boolean(matcherBuildPromise)
+    const isWarmingMatcher = Boolean(matcherBuildPromise) || (effectiveRoster.length === 0 && cachedLabeledEntries.length === 0)
     const results = []
 
     for (const detection of detections) {
@@ -736,7 +782,7 @@ export async function detectAndMatchAllFaces(videoElement, enrolledUsers, explic
 
       // Gate 3: Strict Multi-Angle Consensus + Ambiguity Margin Match
       const match = findStrictConsensusMatch(detection.descriptor, cachedLabeledEntries, effectiveThreshold)
-      const matchedUser = match.matched ? (enrolledUsers || []).find(u => u.user_id === match.label) : null
+      const matchedUser = match.matched ? effectiveRoster.find(u => u.user_id === match.label && u.active !== false) : null
       const isMatched = Boolean(match.matched && matchedUser)
 
       let confidence = 0

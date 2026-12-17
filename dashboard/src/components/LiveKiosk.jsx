@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { checkInStudent, fetchUsers, fetchAttendance, removeAttendanceRecord } from '../services/api'
+import { checkInStudent, fetchUsers, fetchAttendance, removeAttendanceRecord, getCachedUsersSync } from '../services/api'
 import {
   buildFaceMatcher,
   detectAndMatchAllFaces,
@@ -15,7 +15,7 @@ export default function LiveKiosk({ onScanSuccess }) {
   const [availableCameras, setAvailableCameras] = useState([])
   const [selectedCameraId, setSelectedCameraId] = useState(localStorage.getItem('kiosk_selected_camera') || '')
   const [selectedCameraName, setSelectedCameraName] = useState(localStorage.getItem('kiosk_selected_camera_name') || 'Logi C270 HD Webcam')
-  const [enrolledUsers, setEnrolledUsers] = useState([])
+  const [enrolledUsers, setEnrolledUsers] = useState(() => getCachedUsersSync() || [])
   const [recentVerifications, setRecentVerifications] = useState([])
   const [activeDetections, setActiveDetections] = useState([])
   const [removingId, setRemovingId] = useState(null)
@@ -27,7 +27,7 @@ export default function LiveKiosk({ onScanSuccess }) {
   const scanLoopTimer = useRef(null)
   const scanActiveRef = useRef(false)
   const isScanningRef = useRef(false)
-  const enrolledUsersRef = useRef([])
+  const enrolledUsersRef = useRef(enrolledUsers)
   const cooldownMap = useRef(new Map())
   const burstMap = useRef(new Map()) // user_id -> { count: number, firstSeen: number }
 

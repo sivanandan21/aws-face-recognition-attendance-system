@@ -9,6 +9,7 @@ const BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '')
 const API_KEY = import.meta.env.VITE_API_KEY || 'dev-kiosk-secret-key-change-in-prod'
 
 const LOCAL_USERS_KEY = 'smart_attendance_users'
+const LOCAL_USERS_META_KEY = 'smart_attendance_users_meta'
 const LOCAL_LOGS_KEY = 'smart_attendance_logs'
 const SYNCED_USERS_KEY = 'smart_attendance_synced_user_ids'
 const SYNCED_LOGS_KEY = 'smart_attendance_synced_log_keys'
@@ -16,6 +17,53 @@ const MOCK_IDS = new Set(['22222', 'STU101', 'STU102', 'STU103', 'STU104', 'STU1
 
 let userSyncInFlight = null
 let logSyncInFlight = null
+let memoryUsersCache = null
+let memoryUsersFetchedAt = 0
+let inflightUsersFetch = null
+
+function stripUserImages(user) {
+  if (!user) return null
+  return {
+    user_id: user.user_id,
+    full_name: user.full_name || user.user_id,
+    roll_number: user.roll_number || '',
+    department: user.department || 'General',
+    class_id: user.class_id || '',
+    email: user.email || '',
+    phone: user.phone || '',
+    active: user.active !== false,
+    enrolled_at: user.enrolled_at || '',
+    updated_at: user.updated_at || '',
+    imageCount: Array.isArray(user.images) ? user.images.length : (user.imageCount || 0),
+  }
+}
+
+function saveUsersCaches(usersList) {
+  if (!Array.isArray(usersList)) return
+  memoryUsersCache = usersList
+  memoryUsersFetchedAt = Date.now()
+  // Always persist lightweight metadata (~3 KB) first so localStorage never misses new names
+  writeLocalJson(LOCAL_USERS_META_KEY, usersList.map(stripUserImages).filter(Boolean))
+  try {
+    localStorage.setItem(LOCAL_USERS_KEY, JSON.stringify(usersList))
+  } catch {
+    // Full base64 roster can exceed 5 MB browser quota; remove stale oversized copy so descriptor cache keeps working
+    try {
+      localStorage.removeItem(LOCAL_USERS_KEY)
+    } catch {
+      // Ignore storage error
+    }
+  }
+}
+
+export function getCachedUsersSync() {
+  if (Array.isArray(memoryUsersCache) && memoryUsersCache.length > 0) {
+    return memoryUsersCache
+  }
+  const fullLocal = readLocalJson(LOCAL_USERS_KEY)
+  if (fullLocal.length > 0) return fullLocal
+  return readLocalJson(LOCAL_USERS_META_KEY)
+}
 
 function getHeaders() {
   const headers = { 'Content-Type': 'application/json' }
@@ -172,7 +220,7 @@ export async function fetchAttendance(dateStr, department) {
   } catch (err) {
     console.warn('API fetch fallback:', err)
     const localLogs = readLocalJson(LOCAL_LOGS_KEY)
-    const localUsers = readLocalJson(LOCAL_USERS_KEY)
+    const localUsers = getCachedUsersSync()
     const filtered = localLogs.filter(
       l => (l.check_in_date || getIstDate(l.check_in_time)) === targetDate
     )
@@ -240,28 +288,43 @@ export async function removeAttendanceRecord(userId, dateStr) {
   }
 }
 
-export async function fetchUsers() {
+export async function fetchUsers(options = {}) {
+  const forceRefresh = Boolean(options && options.forceRefresh)
   const rawLocal = readLocalJson(LOCAL_USERS_KEY)
   const localUsers = rawLocal.filter(u => u && !MOCK_IDS.has(u.user_id))
   if (localUsers.length !== rawLocal.length) {
     writeLocalJson(LOCAL_USERS_KEY, localUsers)
   }
 
-  const url = `${BASE_URL}/users`
-  try {
-    const res = await fetch(url, { headers: getHeaders() })
-    if (!res.ok) throw new Error(`HTTP ${res.status}`)
-    const rawRemote = await res.json()
-    const filteredRemote = (Array.isArray(rawRemote) ? rawRemote : []).filter(
-      ru => ru && !MOCK_IDS.has(ru.user_id)
-    )
-
-    const merged = await syncLegacyLocalUsers(filteredRemote)
-    writeLocalJson(LOCAL_USERS_KEY, merged)
-    return merged
-  } catch (err) {
-    return localUsers
+  if (!forceRefresh && Array.isArray(memoryUsersCache) && (Date.now() - memoryUsersFetchedAt) < 25000) {
+    return memoryUsersCache
   }
+
+  if (inflightUsersFetch && !forceRefresh) {
+    return inflightUsersFetch
+  }
+
+  const url = `${BASE_URL}/users`
+  inflightUsersFetch = (async () => {
+    try {
+      const res = await fetch(url, { headers: getHeaders() })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const rawRemote = await res.json()
+      const filteredRemote = (Array.isArray(rawRemote) ? rawRemote : []).filter(
+        ru => ru && !MOCK_IDS.has(ru.user_id)
+      )
+
+      const merged = await syncLegacyLocalUsers(filteredRemote)
+      saveUsersCaches(merged)
+      return merged
+    } catch (err) {
+      return getCachedUsersSync()
+    } finally {
+      inflightUsersFetch = null
+    }
+  })()
+
+  return inflightUsersFetch
 }
 
 export async function checkInStudent(data) {
@@ -330,8 +393,12 @@ export async function fetchUser(userId) {
 
 export async function updateUser(userId, data) {
   const localUsers = readLocalJson(LOCAL_USERS_KEY)
-  const updatedLocal = localUsers.map(u => u.user_id === userId ? { ...u, ...data, updated_at: new Date().toISOString() } : u)
+  const nowIso = new Date().toISOString()
+  const updatedLocal = localUsers.map(u => u.user_id === userId ? { ...u, ...data, updated_at: nowIso } : u)
   writeLocalJson(LOCAL_USERS_KEY, updatedLocal)
+  if (Array.isArray(memoryUsersCache)) {
+    saveUsersCaches(memoryUsersCache.map(u => u.user_id === userId ? { ...u, ...data, updated_at: nowIso } : u))
+  }
 
   const url = `${BASE_URL}/users/${encodeURIComponent(userId)}`
   try {
@@ -341,7 +408,11 @@ export async function updateUser(userId, data) {
       body: JSON.stringify(data)
     })
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
-    return await res.json()
+    const updatedUser = await res.json()
+    if (Array.isArray(memoryUsersCache)) {
+      saveUsersCaches(memoryUsersCache.map(u => u.user_id === userId ? updatedUser : u))
+    }
+    return updatedUser
   } catch (err) {
     console.warn('updateUser remote fallback:', err)
     return updatedLocal.find(u => u.user_id === userId) || data
@@ -352,6 +423,9 @@ export async function deleteUser(userId) {
   const localUsers = readLocalJson(LOCAL_USERS_KEY)
   const updatedLocal = localUsers.map(u => u.user_id === userId ? { ...u, active: false } : u)
   writeLocalJson(LOCAL_USERS_KEY, updatedLocal)
+  if (Array.isArray(memoryUsersCache)) {
+    saveUsersCaches(memoryUsersCache.map(u => u.user_id === userId ? { ...u, active: false } : u))
+  }
 
   const url = `${BASE_URL}/users/${encodeURIComponent(userId)}`
   try {
@@ -368,13 +442,21 @@ export async function deleteUser(userId) {
 }
 
 export async function addUserFaces(userId, images) {
+  const nowIso = new Date().toISOString()
   const localUsers = readLocalJson(LOCAL_USERS_KEY)
   const targetUser = localUsers.find(u => u.user_id === userId)
   if (targetUser) {
     if (!targetUser.images) targetUser.images = []
     targetUser.images.push(...images)
-    targetUser.updated_at = new Date().toISOString()
+    targetUser.updated_at = nowIso
     writeLocalJson(LOCAL_USERS_KEY, localUsers)
+  }
+  if (Array.isArray(memoryUsersCache)) {
+    saveUsersCaches(memoryUsersCache.map(u => {
+      if (u.user_id !== userId) return u
+      const nextImgs = [...(u.images || []), ...images]
+      return { ...u, images: nextImgs, updated_at: nowIso }
+    }))
   }
 
   const url = `${BASE_URL}/users/${encodeURIComponent(userId)}/faces`
@@ -385,7 +467,11 @@ export async function addUserFaces(userId, images) {
       body: JSON.stringify({ images })
     })
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
-    return await res.json()
+    const payload = await res.json()
+    if (payload?.user && Array.isArray(memoryUsersCache)) {
+      saveUsersCaches(memoryUsersCache.map(u => u.user_id === userId ? payload.user : u))
+    }
+    return payload
   } catch (err) {
     console.warn('addUserFaces remote fallback:', err)
     return {
@@ -397,6 +483,7 @@ export async function addUserFaces(userId, images) {
 }
 
 export async function removeUserFace(userId, faceIndex) {
+  const nowIso = new Date().toISOString()
   const localUsers = readLocalJson(LOCAL_USERS_KEY)
   const targetUser = localUsers.find(u => u.user_id === userId)
   if (targetUser && targetUser.images) {
@@ -404,8 +491,15 @@ export async function removeUserFace(userId, faceIndex) {
       throw new Error("Cannot delete the student's only remaining face photo. Add a replacement angle first.")
     }
     targetUser.images.splice(faceIndex, 1)
-    targetUser.updated_at = new Date().toISOString()
+    targetUser.updated_at = nowIso
     writeLocalJson(LOCAL_USERS_KEY, localUsers)
+  }
+  if (Array.isArray(memoryUsersCache)) {
+    saveUsersCaches(memoryUsersCache.map(u => {
+      if (u.user_id !== userId || !Array.isArray(u.images)) return u
+      const nextImgs = u.images.filter((_, idx) => idx !== faceIndex)
+      return { ...u, images: nextImgs, updated_at: nowIso }
+    }))
   }
 
   const url = `${BASE_URL}/users/${encodeURIComponent(userId)}/faces/${faceIndex}`
@@ -456,8 +550,8 @@ export async function enrollStudent(data) {
     }
     const result = await res.json()
 
-    const localUsers = readLocalJson(LOCAL_USERS_KEY)
-    writeLocalJson(LOCAL_USERS_KEY, [newUser, ...localUsers.filter(u => u.user_id !== data.user_id)])
+    const baseUsers = Array.isArray(memoryUsersCache) ? memoryUsersCache : readLocalJson(LOCAL_USERS_KEY)
+    saveUsersCaches([newUser, ...baseUsers.filter(u => u.user_id !== data.user_id)])
 
     const syncedSet = new Set(readLocalJson(SYNCED_USERS_KEY))
     syncedSet.add(data.user_id)
@@ -466,8 +560,8 @@ export async function enrollStudent(data) {
     return result
   } catch (err) {
     console.warn('API /enroll endpoint unavailable, saving to local development store:', err)
-    const localUsers = readLocalJson(LOCAL_USERS_KEY)
-    writeLocalJson(LOCAL_USERS_KEY, [newUser, ...localUsers.filter(u => u.user_id !== data.user_id)])
+    const baseUsers = Array.isArray(memoryUsersCache) ? memoryUsersCache : readLocalJson(LOCAL_USERS_KEY)
+    saveUsersCaches([newUser, ...baseUsers.filter(u => u.user_id !== data.user_id)])
 
     return {
       status: 'ENROLLED',
